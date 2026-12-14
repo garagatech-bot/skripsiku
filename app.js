@@ -44,8 +44,10 @@ const FASE = {
 const FASE_SHORT = { A: 'Proposal', B: 'Penelitian', C: 'Ujian', D: 'Penyelesaian' };
 const FASE_LABEL = { N: 'Belum mengisi', A: 'Proposal', B: 'Penelitian', C: 'Ujian Skripsi', D: 'Penyelesaian', S: 'Selesai' };
 const faseRange = f => { const ix = STAGES.map((s, i) => s.f === f ? i + 1 : 0).filter(Boolean); return ix.length ? 'tahap ' + ix[0] + (ix.length > 1 ? '–' + ix[ix.length - 1] : '') : ''; };
-const JENIS = ['PPT Ujian Hasil', 'SK', 'Undangan Seminar Proposal', 'Undangan Ujian Skripsi',
-  'Link Download Aplikasi', 'Dokumen Skripsi', 'Lainnya'];
+// Jenis lampiran bawaan; daftar aktif diambil dari Pengaturan dosen (meta.jenisLampiran).
+const JENIS_DEF = ['PPT Ujian Hasil', 'SK', 'Undangan Seminar Proposal', 'Undangan Ujian Skripsi',
+  'Link Download Aplikasi', 'Dokumen Skripsi', 'Proposal Bab 1-3'];
+const jenisL = () => { const j = state.meta && state.meta.jenisLampiran; return j && j.length ? j : JENIS_DEF; };
 const BULAN = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
 const MAX_UPLOAD = 10 * 1024 * 1024;
 
@@ -1658,7 +1660,7 @@ function lampiranSection(d) {
     <div class="sec-h"><h3>Lampiran Dokumen</h3></div>
     <p class="hint">Bisa diisi kapan saja. 🔒 Dokumen hanya dapat dibuka oleh dosen pembimbing.</p>
     <form id="fLamp" class="lamp-form">
-      <label>Jenis dokumen<select name="jenis" required><option value="">— pilih —</option>${JENIS.map(j => `<option>${esc(j)}</option>`).join('')}</select></label>
+      <label>Jenis dokumen<select name="jenis" required><option value="">— pilih —</option>${jenisL().map(j => `<option>${esc(j)}</option>`).join('')}</select></label>
       <div class="seg sm"><label><input type="radio" name="mode" value="file" checked> Unggah file</label><label><input type="radio" name="mode" value="link"> Tempel link</label></div>
       <div class="m-file"><input type="file" name="file" accept=".pdf,.ppt,.pptx,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png,.zip,.rar">
         <small class="muted">Maks. 10 MB. Foto dikompres otomatis. File besar (skripsi lengkap, aplikasi) gunakan link Google Drive.</small></div>
@@ -1819,6 +1821,7 @@ function openSettings(tab) {
         </div>
         <label>Nama aplikasi<input name="namaAplikasi" type="text" value="${esc(m0.namaAplikasi || appName())}"></label>
         <label>Daftar konsentrasi <span class="muted" style="font-weight:400">(satu per baris)</span><textarea name="konsentrasi" rows="5">${esc((m0.konsentrasi || []).join('\n'))}</textarea></label>
+        <label>Jenis lampiran dokumen <span class="muted" style="font-weight:400">(satu per baris, tampil sebagai pilihan di menu Lampiran mahasiswa)</span><textarea name="jenisLampiran" rows="6">${esc(jenisL().join('\n'))}</textarea></label>
         <label>Batas "macet" (hari tanpa update)<input name="batasMacet" type="number" min="1" max="365" value="${esc(m0.batasMacet || 30)}"></label>
         <div class="row2">
           <label>PIN dosen baru <span class="muted" style="font-weight:400">(kosongkan jika tetap)</span><input name="pinBaru" type="password" inputmode="numeric" maxlength="8" autocomplete="new-password"></label>
@@ -1860,7 +1863,7 @@ function openSettings(tab) {
     try {
       const r = await busy(f.querySelector('[type=submit]'), () => Api.call('saveSettings', {
         token: sesi.token, namaDosen: f.namaDosen.value, namaSingkat: f.namaSingkat.value, instansi: f.instansi.value,
-        namaAplikasi: f.namaAplikasi.value, konsentrasi: f.konsentrasi.value, batasMacet: f.batasMacet.value,
+        namaAplikasi: f.namaAplikasi.value, konsentrasi: f.konsentrasi.value, jenisLampiran: f.jenisLampiran.value, batasMacet: f.batasMacet.value,
         pinBaru: f.pinBaru.value, T06: f.T06.value, T16: f.T16.value
       }));
       sesi.token = r.token; S.set('sesi', sesi);
@@ -2317,9 +2320,10 @@ function renderDosenBody() {
   else content = STATUS_LEGEND + `<ul class="clist">${chat}</ul>`;
 
   const nLamp = state.dash.lampiran.filter(l => list.some(x => x.s.nim === l.nim)).length;
+  const nMhsLamp = list.filter(x => state.dash.lampiran.some(l => l.nim === x.s.nim)).length;
   $('#dashBody').innerHTML = `
     <section class="card tbl-wrap">
-      <div class="tbl-cap"><span>${view === 'lampiran' ? 'Dokumen terkumpul dari ' : 'Menampilkan '}<b>${list.length}</b> dari ${state.dash.students.length} mahasiswa${view === 'lampiran' ? '' : ' — klik untuk melihat detail'}</span></div>
+      <div class="tbl-cap"><span>${view === 'lampiran' ? `<b>${nLamp}</b> dokumen terkumpul · <b>${nMhsLamp}</b> dari ${list.length} mahasiswa sudah mengunggah` : `Menampilkan <b>${list.length}</b> dari ${state.dash.students.length} mahasiswa — klik untuk melihat detail`}</span></div>
       ${content}
     </section>`;
 }
@@ -2329,7 +2333,9 @@ function lampiranView(list) {
   const by = {}; list.forEach(x => { by[x.s.nim] = x.s; });
   const all = state.dash.lampiran.filter(l => by[l.nim]).sort((a, b) => (b.tanggal || '').localeCompare(a.tanggal || ''));
   const items = all.filter(l => !ui.lj || l.jenis === ui.lj);
-  const chips = ['', ...JENIS].map(j => {
+  // Jenis aktif + jenis lama yang masih punya lampiran (agar dokumen lama tetap bisa disaring).
+  const jl = jenisL().slice(); all.forEach(l => { if (l.jenis && jl.indexOf(l.jenis) < 0) jl.push(l.jenis); });
+  const chips = ['', ...jl].map(j => {
     const n = j ? all.filter(l => l.jenis === j).length : all.length;
     const m = j ? new Set(all.filter(l => l.jenis === j).map(l => l.nim)).size : new Set(all.map(l => l.nim)).size;
     return `<button type="button" class="lj ${ui.lj === j ? 'on' : ''}" data-act="lj" data-v="${esc(j)}">${j ? esc(j) : 'Semua'} <b>${n}</b>${j ? `<small>${m}/${list.length} mhs</small>` : ''}</button>`;

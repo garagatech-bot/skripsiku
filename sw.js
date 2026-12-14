@@ -1,7 +1,7 @@
 /* Service Worker — SKRIPSIKU
  * Naikkan VERSION setiap kali file aplikasi diperbarui lalu deploy ulang.
  */
-const VERSION = 'lb-v1.17.0';
+const VERSION = 'lb-v1.18.0';
 const SHELL = ['./', './index.html', './style.css', './app.js', './config.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png'];
 // vendor/xlsx.full.min.js (pustaka Excel) hanya diunduh saat menu Impor/Template dipakai, lalu ikut tersimpan di cache.
