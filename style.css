@@ -1176,3 +1176,29 @@ body.demo .demo-bar{border-radius:8px}
 [data-theme=dark] .mnote-h b,[data-theme=dark] .tl .note.mn small{color:#c4b5fd}
 [data-theme=dark] .mnote-add{color:#c4b5fd;border-color:#7c3aed}
 [data-theme=dark] .cat-list li.mn{background:rgba(124,58,237,.08)}
+
+/* ===== v1.17 header jendela tidak tembus pandang ===== */
+.sheet>.m-h,.sheet>.tabs{background:var(--glass)}
+.sheet>.m-h{box-shadow:0 1px 0 var(--line)}
+.sheet>.tabs{z-index:2;box-shadow:0 1px 0 var(--line)}
+.modal.detail .dtabs{position:sticky;top:var(--dh,0px);z-index:2;background:var(--glass)}
+
+/* ===== v1.17 pendaftar baru & hapus mahasiswa ===== */
+.badge.new{background:#fff4e0;color:#b45309;border:1px solid #fcd9a6}
+.pend-box{display:flex;gap:12px;align-items:flex-start;padding:14px 16px;background:#fff8eb;border:1px solid #fcd9a6}
+.pend-box b{display:block;margin-bottom:2px}
+.pend-box p{margin:0;font-size:13.5px;color:var(--muted)}
+.pend-card{border:1px solid #fcd9a6;background:#fffcf5}
+.pend-list{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:8px}
+.pend-list li{display:flex;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--glass)}
+.pend-m{flex:1;min-width:0;display:grid;gap:1px}
+.pend-m small{color:var(--muted);font-size:12.5px}
+.pend-j{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pend-a{display:flex;gap:6px;flex-wrap:wrap;flex:0 0 auto}
+.pend-ban{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:10px 12px;border-radius:10px;background:#fff8eb;border:1px solid #fcd9a6}
+.pend-ban b{display:block;color:#b45309}
+.pend-ban span{font-size:13px;color:var(--muted)}
+.del-ul{margin:4px 0;padding-left:18px;display:grid;gap:6px;font-size:13.5px;color:var(--ink)}
+@media(max-width:600px){.pend-list li{flex-wrap:wrap}.pend-a{width:100%;justify-content:flex-end}}
+[data-theme=dark] .pend-box,[data-theme=dark] .pend-ban,[data-theme=dark] .pend-card{background:rgba(245,158,11,.08);border-color:rgba(245,158,11,.35)}
+[data-theme=dark] .badge.new{background:rgba(245,158,11,.15);color:#fbbf24;border-color:rgba(245,158,11,.35)}

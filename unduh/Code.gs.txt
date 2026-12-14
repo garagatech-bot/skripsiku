@@ -12,7 +12,7 @@
  * ============================================================
  */
 
-const VERSI = '1.16';
+const VERSI = '1.17';
 const SH = { MHS: 'Mahasiswa', LAMP: 'Lampiran', SET: 'Pengaturan', ARSIP: 'Arsip', CAT: 'Catatan_Dosen', TAHAP: 'Tahapan', INFO: 'Pengumuman' };
 const TAHAP_COLS = ['Kode', 'Nama', 'Fase', 'Ekstra', 'Catatan_Tetap', 'Bawaan'];
 const FASE_OK = ['A', 'B', 'C', 'D'];
@@ -42,7 +42,7 @@ const JENIS_LAMPIRAN = ['PPT Ujian Hasil', 'SK', 'Undangan Seminar Proposal', 'U
   'Link Download Aplikasi', 'Dokumen Skripsi', 'Lainnya'];
 
 const BASE_COLS = ['NIM', 'Nama', 'Angkatan', 'Judul', 'Peran', 'Pembimbing_Lain', 'Konsentrasi',
-  'No_HP', 'PIN_Hash', 'Dibuat', 'Diperbarui', 'Foto', 'Foto_Ujian', 'Foto_Ujian_Ket', 'Foto_Ujian_Hide'];
+  'No_HP', 'PIN_Hash', 'Dibuat', 'Diperbarui', 'Foto', 'Foto_Ujian', 'Foto_Ujian_Ket', 'Foto_Ujian_Hide', 'Konfirmasi'];
 const LAMP_COLS = ['ID', 'NIM', 'Jenis', 'Nama_File', 'Link', 'File_ID', 'Sumber', 'Tanggal'];
 // Oleh: 'mhs' = catatan revisi yang ditulis mahasiswa sendiri; kosong/'dosen' = catatan revisi dari dosen.
 const CAT_COLS = ['ID', 'NIM', 'Tahap', 'Catatan', 'Tanggal', 'Status', 'Tgl_Selesai', 'Oleh'];
@@ -119,6 +119,8 @@ const ACTIONS = {
   setFotoDosen: apiSetFotoDosen_,
   setFotoUjian: apiSetFotoUjian_,
   hideFotoUjian: apiHideFotoUjian_,
+  konfirmasiMhs: apiKonfirmasiMhs_,
+  hapusMhs: apiHapusMhs_,
   addInfo: apiAddInfo_,
   delInfo: apiDelInfo_,
   pinInfo: apiPinInfo_,
@@ -183,6 +185,8 @@ function apiRegister_(r) {
     set('Judul', safe_(judul)); set('Peran', r.peran); set('Pembimbing_Lain', safe_(String(r.pembimbingLain || '').trim()));
     set('Konsentrasi', kons); set('No_HP', safe_(cleanHp_(r.hp))); set('PIN_Hash', hash);
     set('Dibuat', new Date());
+    // Mendaftar sendiri: tampil di dosen sebagai "pendaftar baru" sampai dikonfirmasi.
+    set('Konfirmasi', 'MENUNGGU');
     stages_().forEach(s => set(s.code + '_OK', false));
     M.sh.appendRow(row);
   });
@@ -422,7 +426,7 @@ function apiSync_(r) {
     ensureSheet_(ss, SH.LAMP, LAMP_COLS);
     ensureSheet_(ss, SH.CAT, CAT_COLS);
     ensureSheet_(ss, SH.INFO, INFO_COLS);
-    ensureSheet_(ss, SH.ARSIP, mhsHeaders_());
+    ensureSheet_(ss, SH.ARSIP, arsipHeaders_());
     if (!ss.getSheetByName(SH.TAHAP)) writeTahapan_(readTahapan_());
     mhs_();   // tambahkan kolom yang belum ada
   });
@@ -587,10 +591,12 @@ function meta_() {
 
 function dashData_() {
   const d = loadAll_();
+  // Lampiran/catatan milik mahasiswa yang sudah dihapus (dipindah ke Arsip) tidak ditampilkan.
+  const ada = {}; d.students.forEach(s => { ada[s.nim] = 1; });
   return {
     students: d.students.map(strip_),
-    lampiran: d.lampiran,
-    catatan: d.catatan,
+    lampiran: d.lampiran.filter(l => ada[l.nim]),
+    catatan: d.catatan.filter(c => ada[c.nim]),
     info: d.info,
     meta: meta_(),
     t: d.t
@@ -601,10 +607,12 @@ function meData_(nim) {
   const d = loadAll_();
   const st = d.students.filter(x => x.nim === nim)[0];
   if (!st) throw new Error('SESI: Data mahasiswa tidak ditemukan.');
+  // Pendaftar yang belum dikonfirmasi dosen belum boleh melihat data teman maupun pengumuman.
+  const ok = !st.menunggu;
   return {
     profil: strip_(st),
     // Sebaran progres teman bimbingan: hanya nama, angkatan, foto & tahap selesai (tanpa NIM/judul/catatan).
-    sebaran: d.students.map(x => ({
+    sebaran: d.students.filter(x => (ok && !x.menunggu) || x.nim === nim).map(x => ({
       nama: x.nama, angkatan: x.angkatan, foto: x.foto, saya: x.nim === nim,
       // Foto yang disembunyikan dosen tidak dikirim ke mahasiswa lain.
       fotoUjian: (x.fotoUjianHide && x.nim !== nim) ? '' : (x.fotoUjian || ''), fotoUjianKet: (x.fotoUjianHide && x.nim !== nim) ? '' : (x.fotoUjianKet || ''), tglUjian: (x.progres.T17 && x.progres.T17.ok) ? x.progres.T17.tgl : '',
@@ -612,7 +620,7 @@ function meData_(nim) {
     })),
     // Link file TIDAK dikirim ke mahasiswa: dokumen hanya dibuka oleh dosen.
     catatan: d.catatan.filter(c => c.nim === nim),
-    info: d.info,
+    info: ok ? d.info : [],
     lampiran: d.lampiran.filter(l => l.nim === nim)
       .map(l => ({ id: l.id, jenis: l.jenis, nama: l.nama, sumber: l.sumber, tanggal: l.tanggal })),
     meta: meta_()
@@ -668,6 +676,8 @@ function loadAll_() {
       fotoUjian: ix.Foto_Ujian != null ? str_(r[ix.Foto_Ujian]) : '',
       fotoUjianKet: ix.Foto_Ujian_Ket != null ? str_(r[ix.Foto_Ujian_Ket]) : '',
       fotoUjianHide: ix.Foto_Ujian_Hide != null ? isTrue_(r[ix.Foto_Ujian_Hide]) : false,
+      menunggu: ix.Konfirmasi != null && str_(r[ix.Konfirmasi]).toUpperCase() === 'MENUNGGU',
+      dibuat: ix.Dibuat != null ? date_(r[ix.Dibuat], tz) : '',
       diperbarui: upd instanceof Date ? upd.toISOString() : str_(upd),
       progres: progres,
       _hash: str_(r[ix.PIN_Hash])
@@ -914,6 +924,54 @@ function apiHideFotoUjian_(r) {
   clearCache_();
   return { nim: nim, hide: hide };
 }
+// Dosen menerima pendaftar baru (mahasiswa yang mendaftar sendiri).
+function apiKonfirmasiMhs_(r) {
+  authDosen_(r.token);
+  const nim = cleanNim_(r.nim);
+  withLock_(() => {
+    const M = mhs_();
+    const i = findRow_(M, nim);
+    if (i < 0) throw new Error('NIM tidak ditemukan.');
+    M.v[i][M.ix.Konfirmasi] = '';
+    writeRow_(M, i);
+  });
+  clearCache_();
+  return { nim: nim };
+}
+
+// Dosen menghapus mahasiswa: baris dipindah ke sheet Arsip (tidak hilang permanen), lalu dihapus dari sheet Mahasiswa.
+// Catatan, lampiran, dan file di Drive tetap disimpan sehingga bisa dipulihkan dengan memindahkan baris kembali.
+function apiHapusMhs_(r) {
+  authDosen_(r.token);
+  const nim = cleanNim_(r.nim);
+  if (cleanNim_(r.konfirmasi) !== nim) throw new Error('Konfirmasi NIM tidak cocok.');
+  let nama = '';
+  withLock_(() => {
+    const M = mhs_();
+    const i = findRow_(M, nim);
+    if (i < 0) throw new Error('NIM tidak ditemukan.');
+    nama = str_(M.v[i][M.ix.Nama]);
+    arsipRows_(M, [i], 'Dihapus dosen');
+  });
+  clearCache_();
+  return { nim: nim, nama: nama };
+}
+
+// Salin baris-baris sheet Mahasiswa (indeks M.v) ke Arsip beserta keterangan, lalu hapus dari sheet Mahasiswa.
+function arsipRows_(M, idx, ket) {
+  const ss = SpreadsheetApp.getActive();
+  ensureSheet_(ss, SH.ARSIP, arsipHeaders_());
+  const A = ss.getSheetByName(SH.ARSIP);
+  const ah = A.getRange(1, 1, 1, A.getLastColumn()).getValues()[0].map(h => String(h).trim());
+  const now = new Date();
+  const rows = idx.map(i => sanitizeRow_(ah.map(h => h === 'Arsip_Ket' ? ket : h === 'Arsip_Tgl' ? now : (M.ix[h] != null ? M.v[i][M.ix[h]] : ''))))
+    .map(row => row.map((v, k) => (ah[k] === 'NIM' || ah[k] === 'Angkatan') && v !== '' ? "'" + String(v).replace(/^'/, '') : v));
+  if (rows.length) A.getRange(A.getLastRow() + 1, 1, rows.length, ah.length).setValues(rows);
+  idx.slice().sort((a, b) => b - a).forEach(i => M.sh.deleteRow(i + 1));
+  return rows.length;
+}
+function arsipHeaders_() { return mhsHeaders_().concat(['Arsip_Ket', 'Arsip_Tgl']); }
+
 function ujianFolder_() {
   const id = settings_().UJIAN_FOLDER_ID;
   if (id) { try { return DriveApp.getFolderById(id); } catch (e) { } }
@@ -1138,7 +1196,7 @@ function setup() {
   const ss = SpreadsheetApp.getActive();
   ensureSheet_(ss, SH.MHS, mhsHeaders_());
   ensureSheet_(ss, SH.LAMP, LAMP_COLS);
-  ensureSheet_(ss, SH.ARSIP, mhsHeaders_());
+  ensureSheet_(ss, SH.ARSIP, arsipHeaders_());
   ensureSheet_(ss, SH.CAT, CAT_COLS);
   ensureSheet_(ss, SH.INFO, INFO_COLS);
   if (!ss.getSheetByName(SH.TAHAP)) writeTahapan_(readTahapan_());
@@ -1184,19 +1242,10 @@ function arsipkanLulus() {
   let moved = 0;
   withLock_(() => {
     const M = mhs_();
-    const A = sheet_(SH.ARSIP);
-    const ah = A.getRange(1, 1, 1, A.getLastColumn()).getValues()[0].map(h => String(h).trim());
-    const rows = [], del = [];
-    for (let i = 1; i < M.v.length; i++) {
-      const akhir = stages_()[stages_().length - 1];
-      if (isTrue_(M.v[i][M.ix[akhir.code + '_OK']])) {
-        rows.push(ah.map(h => M.ix[h] != null ? M.v[i][M.ix[h]] : ''));
-        del.push(i + 1);
-      }
-    }
-    if (rows.length) A.getRange(A.getLastRow() + 1, 1, rows.length, ah.length).setValues(rows);
-    del.reverse().forEach(r => M.sh.deleteRow(r));
-    moved = rows.length;
+    const akhir = stages_()[stages_().length - 1];
+    const idx = [];
+    for (let i = 1; i < M.v.length; i++) if (isTrue_(M.v[i][M.ix[akhir.code + '_OK']])) idx.push(i);
+    moved = arsipRows_(M, idx, 'Lulus');
   });
   clearCache_();
   notify_(moved + ' mahasiswa dipindahkan ke sheet Arsip.');

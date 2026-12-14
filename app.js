@@ -100,6 +100,12 @@ function modal(html) {
   document.body.appendChild(m);
   document.body.classList.add('noscroll');
   m._close = close;
+  // Tab yang menempel (sticky) diletakkan tepat di bawah header jendela agar tidak saling tumpang tindih.
+  requestAnimationFrame(() => {
+    const h = m.querySelector('.m-h'), t = m.querySelector('.sheet > .tabs');
+    if (h && t) t.style.top = h.offsetHeight + 'px';
+    if (h) m.style.setProperty('--dh', h.offsetHeight + 'px');
+  });
   return m;
 }
 
@@ -989,7 +995,9 @@ function infoStrip(d) {
 }
 
 // Menu Pengumuman & Unduhan (mahasiswa)
+const pendingBox = () => `<section class="card pend-box"><span class="kic sm">⏳</span><div><b>Pendaftaran Anda menunggu konfirmasi dosen</b><p>Logbook dan lampiran sudah bisa diisi. Menu Sebaran dan Pengumuman akan terbuka setelah dosen pembimbing mengonfirmasi bahwa Anda mahasiswa bimbingannya.</p></div></section>`;
 function infoPage(d) {
+  if (d.profil && d.profil.menunggu) return pendingBox();
   const all = d.info || [];
   const nu = new Set(unreadInfo().map(x => x.id));
   const f = ui.ij || '';
@@ -1440,7 +1448,7 @@ function renderMhs() {
   const t = ui.mtab || 'log';
   let body = '';
   if (t === 'log') {
-    body = `${installCard('app')}${mhsHero(d)}
+    body = `${installCard('app')}${p.menunggu ? pendingBox() : ''}${mhsHero(d)}
     ${infoStrip(d)}
     ${(p.progres.T17 || {}).ok && !p.fotoUjian ? `<button type="button" class="info-strip fu-strip" data-act="fotoujian"><span class="kic sm">🎓</span><span class="is-t"><b>Selamat, ujian skripsi selesai!</b><small>Unggah foto ujian Anda agar teman-teman termotivasi.</small></span><span class="go">Unggah</span></button>` : ''}
     ${catatanSection(d)}
@@ -1461,6 +1469,7 @@ function renderMhs() {
 
 // Sebaran progres teman bimbingan (versi mahasiswa): hanya tahap, tanpa detail & tidak bisa diklik.
 function sebaranMhs(d) {
+  if (d.profil && d.profil.menunggu) return pendingBox();
   const all = d.sebaran || [];
   const me = all.find(x => x.saya);
   const angks = [...new Set(all.map(x => x.angkatan))].sort();
@@ -2107,6 +2116,52 @@ function lineChart(days) {
   </svg>`;
 }
 
+// Hapus mahasiswa: konfirmasi dengan mengetik NIM. Data dipindah ke sheet Arsip (tidak hilang permanen).
+function openHapusMhs(nim) {
+  const s = state.dash.students.find(x => x.nim === nim); if (!s) return;
+  const nL = ((state.dash.lampiran || []).filter(l => l.nim === nim)).length, nC = ((state.dash.catatan || []).filter(c => c.nim === nim)).length;
+  const m = modal(`<header class="m-h"><h3>🗑 Hapus mahasiswa?</h3><button class="x" data-close>✕</button></header>
+    <form class="m-b form" id="fHapus">
+      <div class="prof" style="gap:12px">${avatar(s.nama, s.foto, 48)}<div><b>${esc(titleCase(s.nama))}</b><p class="muted" style="margin:0">${esc(s.nim)} · Angkatan ${esc(s.angkatan)}</p></div></div>
+      <ul class="del-ul">
+        <li>Mahasiswa ini hilang dari daftar bimbingan, sebaran, dan galeri, serta <b>tidak bisa masuk lagi</b> dengan PIN-nya.</li>
+        <li>Data logbook dipindahkan ke sheet <b>Arsip</b> di Google Spreadsheet. ${nC} catatan dan ${nL} lampiran tetap tersimpan, jadi data bisa dipulihkan.</li>
+        <li>Jika NIM ini mendaftar lagi, ia akan muncul sebagai pendaftar baru yang perlu dikonfirmasi.</li>
+      </ul>
+      <label>Ketik NIM <b class="mono">${esc(s.nim)}</b> untuk mengonfirmasi</label>
+      <input name="nim" inputmode="numeric" autocomplete="off" placeholder="${esc(s.nim)}">
+      <div class="m-actions"><button type="submit" class="btn danger" disabled>Hapus mahasiswa</button><button type="button" class="btn ghost" data-close>Batal</button></div>
+    </form>`);
+  const f = m.querySelector('#fHapus'), b = f.querySelector('[type=submit]');
+  f.nim.addEventListener('input', () => { b.disabled = f.nim.value.replace(/\D/g, '') !== nim; });
+  setTimeout(() => f.nim.focus(), 50);
+  f.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (b.disabled) return;
+    try {
+      await busy(b, () => Api.call('hapusMhs', { token: sesi.token, nim, konfirmasi: f.nim.value }));
+      state.dash.students = state.dash.students.filter(x => x.nim !== nim);
+      state.dash.lampiran = (state.dash.lampiran || []).filter(l => l.nim !== nim);
+      state.dash.catatan = (state.dash.catatan || []).filter(c => c.nim !== nim);
+      S.set('dash', state.dash);
+      document.querySelectorAll('.modal').forEach(x => x._close && x._close());
+      renderDosenBody();
+      toast(titleCase(s.nama) + ' dihapus dan dipindahkan ke Arsip.', 'ok');
+    } catch (er) { if (er.sesi) return logout(er.message); toast(er.message, 'err'); }
+  });
+}
+// Kartu di Beranda dosen: mahasiswa yang mendaftar sendiri dan belum dikonfirmasi.
+function pendingCard(list) {
+  return `<section class="card pend-card">
+    <div class="sec-h"><h3>🆕 ${list.length} pendaftar baru perlu dikonfirmasi</h3></div>
+    <p class="hint">Mahasiswa ini mendaftar sendiri dengan NIM-nya. Terima jika benar mahasiswa bimbingan Anda; hapus jika bukan atau salah daftar. Sebelum diterima, mereka tidak dapat melihat sebaran teman dan pengumuman.</p>
+    <ul class="pend-list">${list.map(s => `<li>
+      ${avatar(s.nama, s.foto, 40)}
+      <div class="pend-m"><b>${esc(titleCase(s.nama))}</b><small>${esc(s.nim)} · Angk. ${esc(s.angkatan)} · ${esc(s.peran || '')}${s.dibuat ? ' · daftar ' + esc(fmtTgl(s.dibuat)) : ''}</small><small class="pend-j">${esc(s.judul || '')}</small></div>
+      <div class="pend-a"><button type="button" class="btn sm primary" data-act="mhsok" data-nim="${esc(s.nim)}">✓ Terima</button><button type="button" class="btn sm" data-act="detail" data-nim="${esc(s.nim)}">Lihat</button><button type="button" class="btn sm danger" data-act="mhsdel" data-nim="${esc(s.nim)}">Hapus</button></div>
+    </li>`).join('')}</ul>
+  </section>`;
+}
 function homeHtml() {
   const d = state.dash, batas = (d.meta || {}).batasMacet || 30;
   const all = d.students.map(s => ({ s, v: derive(s, batas) }));
@@ -2133,7 +2188,8 @@ function homeHtml() {
       ${e.k === 'stage' ? `<span class="fasep ${e.st.f}">${FASE_SHORT[e.st.f]}</span>` : e.k === 'mn' ? '<span class="fasep D">Catatan</span>' : '<span class="fasep S">Revisi</span>'}
       <small>${relHari(e.t)}</small>${ic('chev', 18)}</li>`).join('');
   const perhatian = macet + revN;
-  return `<section class="mhero">
+  const pend = d.students.filter(s => s.menunggu);
+  return `${pend.length ? pendingCard(pend) : ''}<section class="mhero">
       <div class="card idc">
         <div class="idc-txt">
           <p class="eyebrow-soft">Dosen pembimbing skripsi</p>
@@ -2232,7 +2288,7 @@ function renderDosenBody() {
       <span class="ci-av">${avatar(s.nama, s.foto, 52)}<i class="sd ${st.k}" title="${st.l}"></i></span>
       <div class="ci-m">
         <div class="ci-t"><b class="ci-n">${esc(s.nama)}</b><span class="ci-time ${v.macet ? 'red' : ''}">${upd}</span></div>
-        <div class="ci-s"><span class="mono">${esc(s.nim)}</span><span class="dotsep">·</span>Angk. ${esc(s.angkatan)}<span class="badge ${s.peran === 'Pembimbing 2' ? 'p2' : 'p1'}">${s.peran === 'Pembimbing 2' ? 'P2' : 'P1'}</span>${s.konsentrasi ? `<span class="ci-k">${esc(s.konsentrasi)}</span>` : ''}</div>
+        <div class="ci-s"><span class="mono">${esc(s.nim)}</span><span class="dotsep">·</span>Angk. ${esc(s.angkatan)}<span class="badge ${s.peran === 'Pembimbing 2' ? 'p2' : 'p1'}">${s.peran === 'Pembimbing 2' ? 'P2' : 'P1'}</span>${s.menunggu ? '<span class="badge new">Pendaftar baru</span>' : ''}${s.konsentrasi ? `<span class="ci-k">${esc(s.konsentrasi)}</span>` : ''}</div>
         <div class="ci-x"><span class="fasep ${v.fase}">${FASE_LABEL[v.fase]}</span>${v.last ? esc(v.last.n) + ' · ' + esc(fmtTgl(v.lastTgl)) : '<span class="gray">belum ada tahap</span>'}</div>
       </div>
       <div class="ci-r">${ring(v.pct, 42)}${rv ? `<span class="bub" title="${rv} catatan revisi belum selesai">${rv}</span>` : ''}</div>
@@ -2317,6 +2373,7 @@ function detailHtml(nim) {
       <span class="st-pill ${st.k}"><i class="sd ${st.k}"></i>${st.l}</span></div></div>
     <button class="x" data-close>✕</button></header>
   <div class="m-b">
+    ${s.menunggu ? `<div class="pend-ban"><div><b>🆕 Pendaftar baru</b><span>Mendaftar sendiri${s.dibuat ? ' pada ' + esc(fmtTgl(s.dibuat)) : ''}. Pastikan ini mahasiswa bimbingan Anda.</span></div><div class="pend-a"><button type="button" class="btn sm primary" data-act="mhsok" data-nim="${esc(s.nim)}">✓ Terima</button><button type="button" class="btn sm danger" data-act="mhsdel" data-nim="${esc(s.nim)}">Hapus</button></div></div>` : ''}
     <p class="judul" style="margin:0">${esc(s.judul || '(judul belum diisi)')}</p>
     <div class="chips" style="margin:0">${dosenChip(s.peran)}${s.pembimbingLain ? `<span class="chip">${lain}: ${esc(s.pembimbingLain)}</span>` : ''}</div>
     <div class="prog" style="margin:0"><div class="bar"><i style="width:${v.pct}%"></i></div><b>${v.n}/${TOTAL}</b></div>
@@ -2325,6 +2382,7 @@ function detailHtml(nim) {
       ${s.hp ? `<a class="btn sm wa" href="https://wa.me/${waNum(s.hp)}" target="_blank" rel="noopener">WhatsApp ${esc(s.hp)}</a>` : ''}
       <button class="btn sm ghost" data-act="editmhs" data-nim="${esc(s.nim)}">✎ Ubah data</button>
       <button class="btn sm danger" data-act="resetpin" data-nim="${esc(s.nim)}">Reset PIN</button>
+      <button class="btn sm danger" data-act="mhsdel" data-nim="${esc(s.nim)}">🗑 Hapus mahasiswa</button>
     </div>
     <nav class="dtabs">${tab('tl', '🕑 Linimasa')}${tab('cat', '📝 Catatan', rv + nMn)}${tab('lamp', '📎 Lampiran', lamp.length)}</nav>
     ${dt === 'tl' ? `<ol class="tl">${tl}</ol>` : ''}
@@ -2580,6 +2638,16 @@ document.addEventListener('click', async e => {
       const c = state.dash.catatan.find(x => x.id === a.dataset.id);
       if (c) { c.status = sel ? 'selesai' : 'baru'; c.tglSelesai = sel ? today() : ''; }
       refreshDetail();
+    }
+    else if (act === 'mhsdel') openHapusMhs(a.dataset.nim);
+    else if (act === 'mhsok') {
+      const nim = a.dataset.nim;
+      await busy(a, () => Api.call('konfirmasiMhs', { token: sesi.token, nim }));
+      const s = state.dash.students.find(x => x.nim === nim); if (s) s.menunggu = false;
+      S.set('dash', state.dash);
+      if (document.querySelector('.modal.detail')) refreshDetail();
+      renderDosenBody();
+      toast((s ? titleCase(s.nama) : nim) + ' diterima sebagai mahasiswa bimbingan.', 'ok');
     }
     else if (act === 'resetpin') {
       const nim = a.dataset.nim;
