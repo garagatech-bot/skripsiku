@@ -1,0 +1,1208 @@
+/**
+ * ============================================================
+ *  SKRIPSIKU — Setiap langkah adalah kemajuan
+ *  Logbook bimbingan skripsi — API (Google Apps Script)
+ *  Dosen pembimbing : Safwan Kasma, S.Kom., M.Pd.
+ * ------------------------------------------------------------
+ *  Script ini dipasang TERIKAT pada file Google Sheets database
+ *  (Ekstensi > Apps Script). Tampilan aplikasi ada di Netlify;
+ *  script ini hanya melayani data JSON (doPost).
+ *
+ *  Langkah pertama: jalankan fungsi  setup  satu kali.
+ * ============================================================
+ */
+
+const VERSI = '1.16';
+const SH = { MHS: 'Mahasiswa', LAMP: 'Lampiran', SET: 'Pengaturan', ARSIP: 'Arsip', CAT: 'Catatan_Dosen', TAHAP: 'Tahapan', INFO: 'Pengumuman' };
+const TAHAP_COLS = ['Kode', 'Nama', 'Fase', 'Ekstra', 'Catatan_Tetap', 'Bawaan'];
+const FASE_OK = ['A', 'B', 'C', 'D'];
+
+// Tahapan bawaan. Tahapan aktif dibaca dari sheet "Tahapan" (bisa ditambah dosen dari menu Pengaturan).
+const DEFAULT_STAGES = [
+  { code: 'T01', fase: 'A', nama: 'ACC Judul' },
+  { code: 'T02', fase: 'A', nama: 'Bimbingan Bab 1' },
+  { code: 'T03', fase: 'A', nama: 'Bimbingan Bab 2' },
+  { code: 'T04', fase: 'A', nama: 'Bimbingan Bab 3' },
+  { code: 'T05', fase: 'A', nama: 'ACC Seminar Proposal' },
+  { code: 'T06', fase: 'A', nama: 'Mendaftar Seminar Proposal di Prodi', extra: 'link' },
+  { code: 'T07', fase: 'A', nama: 'Seminar Proposal' },
+  { code: 'T08', fase: 'A', nama: 'ACC Proposal setelah Seminar (TTD Pengesahan)' },
+  { code: 'T09', fase: 'A', nama: 'Mengumpulkan Proposal di Prodi' },
+  { code: 'T10', fase: 'B', nama: 'Revisi Bab 4' },
+  { code: 'T11', fase: 'B', nama: 'ACC Aplikasi' },
+  { code: 'T12', fase: 'B', nama: 'Revisi Bab 5' },
+  { code: 'T13', fase: 'C', nama: 'ACC Ujian Skripsi' },
+  { code: 'T14', fase: 'C', nama: 'Upload Uji Similarity' },
+  { code: 'T15', fase: 'C', nama: 'Hasil Uji Similarity Keluar', extra: 'persen' },
+  { code: 'T16', fase: 'C', nama: 'Mendaftar Ujian Skripsi di Prodi', extra: 'link' },
+  { code: 'T17', fase: 'C', nama: 'Ujian Skripsi' }
+];
+
+const JENIS_LAMPIRAN = ['PPT Ujian Hasil', 'SK', 'Undangan Seminar Proposal', 'Undangan Ujian Skripsi',
+  'Link Download Aplikasi', 'Dokumen Skripsi', 'Lainnya'];
+
+const BASE_COLS = ['NIM', 'Nama', 'Angkatan', 'Judul', 'Peran', 'Pembimbing_Lain', 'Konsentrasi',
+  'No_HP', 'PIN_Hash', 'Dibuat', 'Diperbarui', 'Foto', 'Foto_Ujian', 'Foto_Ujian_Ket', 'Foto_Ujian_Hide'];
+const LAMP_COLS = ['ID', 'NIM', 'Jenis', 'Nama_File', 'Link', 'File_ID', 'Sumber', 'Tanggal'];
+// Oleh: 'mhs' = catatan revisi yang ditulis mahasiswa sendiri; kosong/'dosen' = catatan revisi dari dosen.
+const CAT_COLS = ['ID', 'NIM', 'Tahap', 'Catatan', 'Tanggal', 'Status', 'Tgl_Selesai', 'Oleh'];
+const INFO_COLS = ['ID', 'Jenis', 'Judul', 'Keterangan', 'Link', 'File_ID', 'Tanggal', 'Sematkan'];
+const JENIS_INFO = ['Buku Panduan', 'Pengumuman', 'Surat Edaran', 'Template', 'Lainnya'];
+const PERAN = ['Pembimbing 1', 'Pembimbing 2'];
+
+const MAX_UPLOAD = 10 * 1024 * 1024;   // 10 MB
+const CACHE_TTL = 600;                 // 10 menit
+const CACHE_KEY = 'LB_DATA';
+const TOKEN_DAYS = 90;
+
+// Daftar tahapan aktif (disimpan sementara per eksekusi).
+let ST_MEMO_ = null;
+function stages_() {
+  if (!ST_MEMO_) ST_MEMO_ = settings_().TAHAPAN;
+  return ST_MEMO_;
+}
+
+function extraCol_(s) { return s.code + (s.extra === 'link' ? '_Link' : '_Persen'); }
+function mhsHeaders_() {
+  const h = BASE_COLS.slice();
+  stages_().forEach(s => {
+    h.push(s.code + '_OK', s.code + '_Tanggal', s.code + '_Catatan');
+    if (s.extra) h.push(extraCol_(s));
+  });
+  return h;
+}
+
+/* =================== HTTP =================== */
+
+function doGet() {
+  return json_({ ok: true, app: 'SKRIPSIKU', versi: VERSI, waktu: new Date().toISOString() });
+}
+
+function doPost(e) {
+  let req;
+  try { req = JSON.parse((e && e.postData && e.postData.contents) || '{}'); }
+  catch (err) { return json_({ ok: false, error: 'Format permintaan tidak valid.' }); }
+  try {
+    const fn = ACTIONS[req.action];
+    if (!fn) throw new Error('Aksi tidak dikenal: ' + req.action);
+    return json_(Object.assign({ ok: true }, fn(req) || {}));
+  } catch (err) {
+    return json_({ ok: false, error: (err && err.message) || String(err) });
+  }
+}
+
+function json_(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+
+const ACTIONS = {
+  login: apiLogin_,
+  setPin: apiSetPin_,
+  register: apiRegister_,
+  me: apiMe_,
+  saveProfile: apiSaveProfile_,
+  saveStage: apiSaveStage_,
+  addLampiran: apiAddLampiran_,
+  delLampiran: apiDelLampiran_,
+  loginDosen: apiLoginDosen_,
+  dashboard: apiDashboard_,
+  resetPin: apiResetPin_,
+  saveMhs: apiSaveMhs_,
+  addCatatan: apiAddCatatan_,
+  delCatatan: apiDelCatatan_,
+  setCatatan: apiSetCatatan_,
+  saveLinks: apiSaveLinks_,
+  meta: () => ({ meta: meta_() }),
+  saveSettings: apiSaveSettings_,
+  importMhs: apiImportMhs_,
+  setFoto: apiSetFoto_,
+  setFotoDosen: apiSetFotoDosen_,
+  setFotoUjian: apiSetFotoUjian_,
+  hideFotoUjian: apiHideFotoUjian_,
+  addInfo: apiAddInfo_,
+  delInfo: apiDelInfo_,
+  pinInfo: apiPinInfo_,
+  saveTahapan: apiSaveTahapan_,
+  sync: apiSync_
+};
+
+/* =================== AKSI MAHASISWA =================== */
+
+// Tanpa pin  -> cek status NIM. Dengan pin -> login.
+function apiLogin_(r) {
+  const nim = cleanNim_(r.nim);
+  const st = findStudent_(nim);
+  const meta = meta_();
+  if (!st) return { status: 'not_found', meta: meta };
+  if (!st._hash) return { status: 'need_pin', profil: publicProfil_(st), meta: meta };
+  if (r.pin == null || r.pin === '') return { status: 'has_pin', nama: st.nama, meta: meta };
+
+  guard_(nim);
+  if (hashPin_(nim, String(r.pin)) !== st._hash) { fail_(nim); throw new Error('PIN salah.'); }
+  okTry_(nim);
+  return { status: 'ok', token: studentToken_(st._hash, nim), data: meData_(nim) };
+}
+
+// Login pertama: mahasiswa membuat PIN + melengkapi konsentrasi.
+function apiSetPin_(r) {
+  const nim = cleanNim_(r.nim);
+  const pin = cleanPin_(r.pin);
+  const kons = r.konsentrasi ? checkKons_(r.konsentrasi) : '';
+  const hash = hashPin_(nim, pin);
+  withLock_(() => {
+    const M = mhs_();
+    const i = findRow_(M, nim);
+    if (i < 0) throw new Error('NIM tidak terdaftar.');
+    if (str_(M.v[i][M.ix.PIN_Hash])) throw new Error('PIN sudah pernah dibuat. Silakan login dengan PIN Anda.');
+    M.v[i][M.ix.PIN_Hash] = hash;
+    if (kons) M.v[i][M.ix.Konsentrasi] = kons;
+    if (r.hp) M.v[i][M.ix.No_HP] = safe_(cleanHp_(r.hp));
+    writeRow_(M, i);
+  });
+  clearCache_();
+  return { status: 'ok', token: studentToken_(hash, nim), data: meData_(nim) };
+}
+
+// Mahasiswa baru yang belum ada di daftar.
+function apiRegister_(r) {
+  const nim = cleanNim_(r.nim);
+  const pin = cleanPin_(r.pin);
+  const nama = String(r.nama || '').trim();
+  const judul = String(r.judul || '').trim();
+  if (nama.length < 3) throw new Error('Nama wajib diisi.');
+  if (judul.length < 10) throw new Error('Judul skripsi wajib diisi.');
+  if (PERAN.indexOf(r.peran) < 0) throw new Error('Pilih peran: Pembimbing 1 atau Pembimbing 2.');
+  const kons = checkKons_(r.konsentrasi);
+  const hash = hashPin_(nim, pin);
+  withLock_(() => {
+    const M = mhs_();
+    if (findRow_(M, nim) >= 0) throw new Error('NIM sudah terdaftar. Silakan login.');
+    const row = M.head.map(() => '');
+    const set = (k, v) => { if (M.ix[k] != null) row[M.ix[k]] = v; };
+    set('NIM', "'" + nim); set('Nama', safe_(nama)); set('Angkatan', "'" + nim.slice(0, 2));
+    set('Judul', safe_(judul)); set('Peran', r.peran); set('Pembimbing_Lain', safe_(String(r.pembimbingLain || '').trim()));
+    set('Konsentrasi', kons); set('No_HP', safe_(cleanHp_(r.hp))); set('PIN_Hash', hash);
+    set('Dibuat', new Date());
+    stages_().forEach(s => set(s.code + '_OK', false));
+    M.sh.appendRow(row);
+  });
+  clearCache_();
+  return { status: 'ok', token: studentToken_(hash, nim), data: meData_(nim) };
+}
+
+function apiMe_(r) {
+  const a = authStudent_(r.token);
+  return { data: meData_(a.nim) };
+}
+
+function apiSaveProfile_(r) {
+  const a = authStudent_(r.token);
+  withLock_(() => {
+    const M = mhs_();
+    const i = findRow_(M, a.nim);
+    if (r.judul != null) {
+      const j = String(r.judul).trim();
+      if (j.length < 10) throw new Error('Judul terlalu pendek.');
+      M.v[i][M.ix.Judul] = safe_(j);
+    }
+    if (r.konsentrasi != null) M.v[i][M.ix.Konsentrasi] = checkKons_(r.konsentrasi);
+    if (r.pembimbingLain != null) M.v[i][M.ix.Pembimbing_Lain] = safe_(String(r.pembimbingLain).trim());
+    if (r.hp != null) M.v[i][M.ix.No_HP] = safe_(cleanHp_(r.hp));
+    writeRow_(M, i);
+  });
+  clearCache_();
+  return { data: meData_(a.nim) };
+}
+
+function apiSaveStage_(r) {
+  const a = authStudent_(r.token);
+  const s = stages_().filter(x => x.code === r.code)[0];
+  if (!s) throw new Error('Tahap tidak dikenal.');
+  const ok = r.ok === true || r.ok === 'true';
+  let tgl = String(r.tgl || '').trim();
+  if (tgl && !/^\d{4}-\d{2}-\d{2}$/.test(tgl)) throw new Error('Format tanggal salah.');
+  if (ok && !tgl) tgl = Utilities.formatDate(new Date(), tz_(), 'yyyy-MM-dd');
+  let x = String(r.x || '').trim().slice(0, 500);
+  if (s.extra === 'link' && x && !/^https?:\/\//i.test(x)) x = 'https://' + x;
+  if (s.extra === 'persen' && x && isNaN(Number(x))) throw new Error('Hasil similarity harus berupa angka.');
+  const now = new Date();
+  withLock_(() => {
+    const M = mhs_();
+    const i = findRow_(M, a.nim);
+    // Checklist berurutan: tahap hanya bisa dicentang jika tahap sebelumnya selesai,
+    // dan hanya bisa dibatalkan jika tahap sesudahnya belum dicentang.
+    const L = stages_(), k = L.indexOf(s);
+    const okAt = t => isTrue_(M.v[i][M.ix[t.code + '_OK']]);
+    if (ok && !okAt(s)) { const blm = L.slice(0, k).filter(t => !okAt(t))[0]; if (blm) throw new Error('Selesaikan dulu tahap "' + blm.nama + '".'); }
+    if (!ok && okAt(s)) { const sdh = L.slice(k + 1).filter(okAt)[0]; if (sdh) throw new Error('Batalkan dulu tahap "' + sdh.nama + '".'); }
+    M.v[i][M.ix[s.code + '_OK']] = ok;
+    M.v[i][M.ix[s.code + '_Tanggal']] = tgl;
+    if (s.extra) M.v[i][M.ix[extraCol_(s)]] = safe_(x);
+    M.v[i][M.ix.Diperbarui] = now;
+    writeRow_(M, i);
+  });
+  clearCache_();
+  return { diperbarui: now.toISOString() };
+}
+
+function apiAddLampiran_(r) {
+  const a = authStudent_(r.token);
+  if (JENIS_LAMPIRAN.indexOf(r.jenis) < 0) throw new Error('Pilih jenis dokumen.');
+  let link = '', fid = '', sumber = '', nama = '';
+  if (r.data) {
+    const bytes = Utilities.base64Decode(r.data);
+    if (bytes.length > MAX_UPLOAD) throw new Error('Ukuran file melebihi 10 MB. Gunakan link Google Drive.');
+    nama = (a.nim + '_' + r.jenis + '_' + String(r.fileName || 'file')).replace(/[\\/:*?"<>|]/g, '_').slice(0, 180);
+    const file = folder_().createFile(Utilities.newBlob(bytes, r.mime || 'application/octet-stream', nama));
+    link = file.getUrl(); fid = file.getId(); sumber = 'upload';
+  } else {
+    link = String(r.link || '').trim();
+    if (!/^https?:\/\/\S+$/i.test(link)) throw new Error('Link tidak valid (harus diawali https://).');
+    nama = link.length > 80 ? link.slice(0, 77) + '…' : link; sumber = 'link';
+  }
+  const id = 'L' + Date.now().toString(36) + Math.floor(Math.random() * 1e4);
+  const now = new Date();
+  withLock_(() => {
+    const sh = sheet_(SH.LAMP);
+    const head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(h => String(h).trim());
+    const ix = index_(head);
+    const row = head.map(() => '');
+    const set = (k, v) => { if (ix[k] != null) row[ix[k]] = v; };
+    set('ID', id); set('NIM', "'" + a.nim); set('Jenis', r.jenis); set('Nama_File', safe_(nama));
+    set('Link', safe_(link)); set('File_ID', fid); set('Sumber', sumber); set('Tanggal', now);
+    sh.appendRow(row);
+  });
+  clearCache_();
+  return { item: { id: id, jenis: r.jenis, nama: nama, sumber: sumber, tanggal: Utilities.formatDate(now, tz_(), 'yyyy-MM-dd') } };
+}
+
+function apiDelLampiran_(r) {
+  const a = authStudent_(r.token);
+  withLock_(() => {
+    const sh = sheet_(SH.LAMP);
+    const v = sh.getDataRange().getValues();
+    const ix = index_(v[0].map(h => String(h).trim()));
+    for (let i = v.length - 1; i >= 1; i--) {
+      if (str_(v[i][ix.ID]) === r.id && str_(v[i][ix.NIM]) === a.nim) {
+        const fid = str_(v[i][ix.File_ID]);
+        if (fid) { try { DriveApp.getFileById(fid).setTrashed(true); } catch (e) { } }
+        sh.deleteRow(i + 1);
+        return;
+      }
+    }
+    throw new Error('Lampiran tidak ditemukan.');
+  });
+  clearCache_();
+  return {};
+}
+
+/* =================== AKSI DOSEN =================== */
+
+function apiLoginDosen_(r) {
+  guard_('DOSEN');
+  const s = settings_();
+  if (!s.PIN_DOSEN || String(r.pin) !== String(s.PIN_DOSEN)) { fail_('DOSEN'); throw new Error('PIN dosen salah.'); }
+  okTry_('DOSEN');
+  const token = makeToken_({ s: 'dosen', r: 'dosen', h: hashPin_('DOSEN', s.PIN_DOSEN).slice(0, 12) });
+  return { token: token, data: dashData_() };
+}
+
+function apiDashboard_(r) {
+  authDosen_(r.token);
+  return { data: dashData_() };
+}
+
+function apiResetPin_(r) {
+  authDosen_(r.token);
+  const nim = cleanNim_(r.nim);
+  withLock_(() => {
+    const M = mhs_();
+    const i = findRow_(M, nim);
+    if (i < 0) throw new Error('NIM tidak ditemukan.');
+    M.v[i][M.ix.PIN_Hash] = '';
+    writeRow_(M, i);
+  });
+  clearCache_();
+  return {};
+}
+
+// Pengaturan dari dasbor: identitas dosen (agar bisa dipakai dosen lain), PIN, konsentrasi, link.
+function apiSaveSettings_(r) {
+  authDosen_(r.token);
+  const s0 = settings_();
+  const nama = String(r.namaDosen || '').trim();
+  if (nama.length < 3) throw new Error('Nama dosen wajib diisi.');
+  const kons = String(r.konsentrasi || '').split(/[,\n]/).map(x => x.trim()).filter(String);
+  if (!kons.length) throw new Error('Isi minimal satu konsentrasi.');
+  const batas = Math.max(1, Math.min(365, Number(r.batasMacet) || 30));
+  const chk = u => { u = String(u || '').trim(); if (u && !/^https?:\/\/\S+$/i.test(u)) throw new Error('Link harus diawali https://'); return u; };
+  const pin = String(r.pinBaru || '').trim();
+  if (pin && !/^\d{4,8}$/.test(pin)) throw new Error('PIN dosen harus 4–8 digit angka.');
+  const vals = {
+    NAMA_DOSEN: nama,
+    NAMA_SINGKAT: String(r.namaSingkat || '').trim() || nama.split(',')[0].trim(),
+    INSTANSI: String(r.instansi || '').trim(),
+    NAMA_APLIKASI: String(r.namaAplikasi || '').trim() || 'SKRIPSIKU',
+    KONSENTRASI: kons.join(', '),
+    BATAS_MACET_HARI: String(batas),
+    LINK_DAFTAR_SEMPRO: chk(r.T06 != null ? r.T06 : s0.LINK_DAFTAR_SEMPRO),
+    LINK_DAFTAR_UJIAN: chk(r.T16 != null ? r.T16 : s0.LINK_DAFTAR_UJIAN)
+  };
+  if (pin) vals.PIN_DOSEN = pin;
+  withLock_(() => {
+    const sh = sheet_(SH.SET);
+    const v = sh.getDataRange().getValues();
+    Object.keys(vals).forEach(k => {
+      let found = false;
+      for (let i = 1; i < v.length; i++) {
+        if (String(v[i][0]).trim() === k) { sh.getRange(i + 1, 2).setNumberFormat('@').setValue(vals[k]); found = true; break; }
+      }
+      if (!found) sh.appendRow([k, vals[k], '']);
+    });
+  });
+  clearCache_();
+  const s = settings_();
+  // PIN berubah -> buat token baru agar dosen tidak ter-logout.
+  const token = makeToken_({ s: 'dosen', r: 'dosen', h: hashPin_('DOSEN', s.PIN_DOSEN).slice(0, 12) });
+  return { token: token, data: dashData_() };
+}
+
+// Impor banyak mahasiswa sekaligus dari Excel (sudah dibaca di browser -> array baris).
+function apiImportMhs_(r) {
+  authDosen_(r.token);
+  const rows = Array.isArray(r.rows) ? r.rows : [];
+  if (!rows.length) throw new Error('Tidak ada data untuk diimpor.');
+  if (rows.length > 1000) throw new Error('Maksimal 1000 baris sekali impor.');
+  const KL = settings_().KONSENTRASI_LIST;
+  const res = { baru: 0, diperbarui: 0, dilewati: 0, gagal: [] };
+  withLock_(() => {
+    const M = mhs_();
+    const pos = {};
+    for (let i = 1; i < M.v.length; i++) { const n = str_(M.v[i][M.ix.NIM]); if (n) pos[n] = i; }
+    let changed = false;
+    const fresh = [];
+    rows.forEach((x, k) => {
+      const nim = String(x.nim || '').replace(/\D/g, '');
+      const nama = String(x.nama || '').trim();
+      if (nim.length < 8 || nim.length > 15) { res.gagal.push('Baris ' + (k + 2) + ': NIM tidak valid'); return; }
+      if (nama.length < 2) { res.gagal.push('Baris ' + (k + 2) + ': nama kosong'); return; }
+      const peran = PERAN.indexOf(x.peran) >= 0 ? x.peran : 'Pembimbing 1';
+      const kons = KL.indexOf(x.konsentrasi) >= 0 ? x.konsentrasi : '';
+      let row;
+      if (pos[nim] === -1) { res.dilewati++; return; }   // NIM ganda di file yang sama
+      if (pos[nim] != null) {
+        if (!r.perbarui) { res.dilewati++; return; }
+        row = M.v[pos[nim]]; changed = true; res.diperbarui++;
+      } else {
+        row = M.head.map(() => '');
+        row[M.ix.NIM] = "'" + nim; row[M.ix.Angkatan] = "'" + nim.slice(0, 2); row[M.ix.Dibuat] = new Date();
+        stages_().forEach(s => { row[M.ix[s.code + '_OK']] = false; });
+        fresh.push(row); pos[nim] = -1; res.baru++;
+      }
+      row[M.ix.Nama] = safe_(nama);
+      row[M.ix.Peran] = peran;
+      if (x.judul) row[M.ix.Judul] = safe_(String(x.judul).trim());
+      if (x.pembimbingLain) row[M.ix.Pembimbing_Lain] = safe_(String(x.pembimbingLain).trim());
+      if (kons) row[M.ix.Konsentrasi] = kons;
+      if (x.hp) row[M.ix.No_HP] = safe_(cleanHp_(x.hp));
+    });
+    const w = M.head.length;
+    if (changed && M.v.length > 1) M.sh.getRange(2, 1, M.v.length - 1, w).setValues(M.v.slice(1).map(sanitizeRow_));
+    if (fresh.length) M.sh.getRange(M.v.length + 1, 1, fresh.length, w).setValues(fresh.map(sanitizeRow_));
+  });
+  clearCache_();
+  return { hasil: res, data: dashData_() };
+}
+
+// Sinkronisasi server (dari Pengaturan): rapikan struktur sheet, bersihkan cache, kirim data terbaru.
+function apiSync_(r) {
+  authDosen_(r.token);
+  withLock_(() => {
+    const ss = SpreadsheetApp.getActive();
+    ensureSheet_(ss, SH.LAMP, LAMP_COLS);
+    ensureSheet_(ss, SH.CAT, CAT_COLS);
+    ensureSheet_(ss, SH.INFO, INFO_COLS);
+    ensureSheet_(ss, SH.ARSIP, mhsHeaders_());
+    if (!ss.getSheetByName(SH.TAHAP)) writeTahapan_(readTahapan_());
+    mhs_();   // tambahkan kolom yang belum ada
+  });
+  clearCache_();
+  const d = dashData_();
+  return {
+    versi: VERSI,
+    stats: { mahasiswa: d.students.length, lampiran: d.lampiran.length, catatan: d.catatan.length, tahapan: stages_().length },
+    data: d
+  };
+}
+
+// Link formulir pendaftaran seminar/ujian: hanya dosen yang mengisi/mengubah, mahasiswa hanya membuka.
+function apiSaveLinks_(r) {
+  authDosen_(r.token);
+  const chk = u => {
+    u = String(u || '').trim();
+    if (u && !/^https?:\/\/\S+$/i.test(u)) throw new Error('Link harus diawali https://');
+    return u;
+  };
+  const a = chk(r.T06), b = chk(r.T16);
+  withLock_(() => { setSetting_('LINK_DAFTAR_SEMPRO', a); setSetting_('LINK_DAFTAR_UJIAN', b); });
+  return { meta: meta_() };
+}
+
+// Dosen menambah mahasiswa bimbingan baru (baru=true) atau mengubah datanya.
+function apiSaveMhs_(r) {
+  authDosen_(r.token);
+  const nim = cleanNim_(r.nim);
+  const nama = String(r.nama || '').trim();
+  const judul = String(r.judul || '').trim();
+  if (nama.length < 3) throw new Error('Nama wajib diisi.');
+  if (PERAN.indexOf(r.peran) < 0) throw new Error('Pilih peran: Pembimbing 1 atau Pembimbing 2.');
+  const kons = r.konsentrasi ? checkKons_(r.konsentrasi) : '';
+  withLock_(() => {
+    const M = mhs_();
+    let i = findRow_(M, nim);
+    if (r.baru) {
+      if (i >= 0) throw new Error('NIM ' + nim + ' sudah terdaftar.');
+      const row = M.head.map(() => '');
+      M.v.push(row); i = M.v.length - 1;
+      row[M.ix.NIM] = "'" + nim; row[M.ix.Angkatan] = "'" + nim.slice(0, 2); row[M.ix.Dibuat] = new Date();
+      stages_().forEach(s => { row[M.ix[s.code + '_OK']] = false; });
+    } else if (i < 0) throw new Error('NIM tidak ditemukan.');
+    const row = M.v[i];
+    row[M.ix.Nama] = safe_(nama); row[M.ix.Judul] = safe_(judul); row[M.ix.Peran] = r.peran;
+    row[M.ix.Pembimbing_Lain] = safe_(String(r.pembimbingLain || '').trim());
+    row[M.ix.Konsentrasi] = kons; row[M.ix.No_HP] = safe_(cleanHp_(r.hp));
+    writeRow_(M, i);
+  });
+  clearCache_();
+  return { data: dashData_() };
+}
+
+// Catatan revisi: dari dosen (tampil di halaman mahasiswa) atau dari mahasiswa sendiri (tampil di halaman dosen).
+function apiAddCatatan_(r) {
+  const p = readToken_(r.token);
+  const mhs = p.r === 'mhs';
+  let nim;
+  const tahap = String(r.tahap || '');
+  const st = stages_();
+  if (tahap && !st.some(s => s.code === tahap)) throw new Error('Tahap tidak dikenal.');
+  if (mhs) {
+    const a = authStudent_(r.token); nim = a.nim;
+    if (!tahap) throw new Error('Pilih tahap untuk catatan ini.');
+    // Hanya tahap yang sudah selesai atau tahap sekarang (tidak terkunci).
+    const next = st.findIndex(s => !(a.st.progres[s.code] && a.st.progres[s.code].ok));
+    const at = st.findIndex(s => s.code === tahap);
+    if (next >= 0 && at > next) throw new Error('Tahap ini masih terkunci. Selesaikan tahap sebelumnya terlebih dahulu.');
+  } else {
+    authDosen_(r.token);
+    nim = cleanNim_(r.nim);
+    if (!findStudent_(nim)) throw new Error('NIM tidak ditemukan.');
+  }
+  const teks = String(r.teks || '').trim().slice(0, mhs ? 1500 : 3000);
+  if (teks.length < 2) throw new Error('Catatan masih kosong.');
+  const id = 'C' + Date.now().toString(36) + Math.floor(Math.random() * 1e4);
+  const now = new Date();
+  withLock_(() => {
+    const sh = catSheet_();
+    const head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(h => String(h).trim());
+    const ix = index_(head);
+    const row = head.map(() => '');
+    row[ix.ID] = id; row[ix.NIM] = "'" + nim; row[ix.Tahap] = tahap; row[ix.Catatan] = safe_(teks);
+    row[ix.Tanggal] = now; row[ix.Status] = mhs ? 'catatan' : 'baru'; row[ix.Oleh] = mhs ? 'mhs' : 'dosen';
+    sh.appendRow(row);
+  });
+  clearCache_();
+  return { item: { id: id, nim: nim, tahap: tahap, teks: teks, tanggal: Utilities.formatDate(now, tz_(), 'yyyy-MM-dd'), status: mhs ? 'catatan' : 'baru', tglSelesai: '', oleh: mhs ? 'mhs' : 'dosen' } };
+}
+
+// Dosen boleh menghapus semua catatan; mahasiswa hanya catatan yang ditulisnya sendiri.
+function apiDelCatatan_(r) {
+  const p = readToken_(r.token);
+  let nim = null;
+  if (p.r === 'mhs') nim = authStudent_(r.token).nim; else authDosen_(r.token);
+  withLock_(() => {
+    const sh = catSheet_();
+    const v = sh.getDataRange().getValues();
+    const ix = index_(v[0].map(h => String(h).trim()));
+    for (let i = v.length - 1; i >= 1; i--) {
+      if (str_(v[i][ix.ID]) !== r.id) continue;
+      if (nim && (str_(v[i][ix.NIM]) !== nim || str_(v[i][ix.Oleh]) !== 'mhs')) throw new Error('Catatan ini tidak dapat dihapus.');
+      sh.deleteRow(i + 1); return;
+    }
+    throw new Error('Catatan tidak ditemukan.');
+  });
+  clearCache_();
+  return {};
+}
+
+// Tandai catatan "sudah direvisi" (mahasiswa pemilik catatan) atau buka lagi (dosen/mahasiswa).
+function apiSetCatatan_(r) {
+  const p = readToken_(r.token);
+  let nim = null;
+  if (p.r === 'mhs') nim = authStudent_(r.token).nim; else authDosen_(r.token);
+  const selesai = r.selesai === true || r.selesai === 'true';
+  withLock_(() => {
+    const sh = catSheet_();
+    const v = sh.getDataRange().getValues();
+    const ix = index_(v[0].map(h => String(h).trim()));
+    for (let i = 1; i < v.length; i++) {
+      if (str_(v[i][ix.ID]) === r.id && (!nim || str_(v[i][ix.NIM]) === nim)) {
+        if (str_(v[i][ix.Oleh]) === 'mhs') throw new Error('Catatan mahasiswa tidak memiliki status revisi.');
+        sh.getRange(i + 1, ix.Status + 1).setValue(selesai ? 'selesai' : 'baru');
+        sh.getRange(i + 1, ix.Tgl_Selesai + 1).setValue(selesai ? new Date() : '');
+        return;
+      }
+    }
+    throw new Error('Catatan tidak ditemukan.');
+  });
+  clearCache_();
+  return {};
+}
+
+function catSheet_() {
+  const ss = SpreadsheetApp.getActive();
+  let sh = ss.getSheetByName(SH.CAT);
+  // ensureSheet_ juga menambahkan kolom baru (mis. Oleh) pada sheet lama.
+  ensureSheet_(ss, SH.CAT, CAT_COLS);
+  if (!sh) sh = ss.getSheetByName(SH.CAT);
+  return sh;
+}
+
+/* =================== DATA =================== */
+
+function meta_() {
+  const s = settings_();
+  const nama = s.NAMA_DOSEN || 'Dosen Pembimbing';
+  return {
+    versi: VERSI,
+    namaDosen: nama,
+    namaSingkat: s.NAMA_SINGKAT || nama.split(',')[0].trim(),
+    instansi: s.INSTANSI || '',
+    fotoDosen: s.FOTO_DOSEN || '',
+    namaAplikasi: (!s.NAMA_APLIKASI || s.NAMA_APLIKASI === 'Logbook Bimbingan Skripsi') ? 'SKRIPSIKU' : s.NAMA_APLIKASI,
+    konsentrasi: s.KONSENTRASI_LIST, batasMacet: s.BATAS_MACET_HARI,
+    links: { T06: s.LINK_DAFTAR_SEMPRO || '', T16: s.LINK_DAFTAR_UJIAN || '' },
+    tahapan: s.TAHAPAN.map(t => ({ c: t.code, n: t.nama, f: t.fase, x: t.extra || '', ct: t.ct || '', b: !!t.bawaan }))
+  };
+}
+
+function dashData_() {
+  const d = loadAll_();
+  return {
+    students: d.students.map(strip_),
+    lampiran: d.lampiran,
+    catatan: d.catatan,
+    info: d.info,
+    meta: meta_(),
+    t: d.t
+  };
+}
+
+function meData_(nim) {
+  const d = loadAll_();
+  const st = d.students.filter(x => x.nim === nim)[0];
+  if (!st) throw new Error('SESI: Data mahasiswa tidak ditemukan.');
+  return {
+    profil: strip_(st),
+    // Sebaran progres teman bimbingan: hanya nama, angkatan, foto & tahap selesai (tanpa NIM/judul/catatan).
+    sebaran: d.students.map(x => ({
+      nama: x.nama, angkatan: x.angkatan, foto: x.foto, saya: x.nim === nim,
+      // Foto yang disembunyikan dosen tidak dikirim ke mahasiswa lain.
+      fotoUjian: (x.fotoUjianHide && x.nim !== nim) ? '' : (x.fotoUjian || ''), fotoUjianKet: (x.fotoUjianHide && x.nim !== nim) ? '' : (x.fotoUjianKet || ''), tglUjian: (x.progres.T17 && x.progres.T17.ok) ? x.progres.T17.tgl : '',
+      done: stages_().map(t => (x.progres[t.code] && x.progres[t.code].ok) ? '1' : '0').join('')
+    })),
+    // Link file TIDAK dikirim ke mahasiswa: dokumen hanya dibuka oleh dosen.
+    catatan: d.catatan.filter(c => c.nim === nim),
+    info: d.info,
+    lampiran: d.lampiran.filter(l => l.nim === nim)
+      .map(l => ({ id: l.id, jenis: l.jenis, nama: l.nama, sumber: l.sumber, tanggal: l.tanggal })),
+    meta: meta_()
+  };
+}
+
+function strip_(st) {
+  const o = Object.assign({}, st);
+  delete o._hash;
+  return o;
+}
+
+function publicProfil_(st) {
+  return { nim: st.nim, nama: st.nama, angkatan: st.angkatan, judul: st.judul, peran: st.peran, pembimbingLain: st.pembimbingLain };
+}
+
+function findStudent_(nim) {
+  return loadAll_().students.filter(x => x.nim === nim)[0] || null;
+}
+
+// Membaca seluruh database SEKALI (getValues), lalu disimpan di CacheService.
+function loadAll_() {
+  const cached = getBig_(CACHE_KEY);
+  if (cached) return cached;
+  const tz = tz_();
+  const m = sheet_(SH.MHS).getDataRange().getValues();
+  const ix = index_(m.shift().map(h => String(h).trim()));
+  const students = [];
+  m.forEach((r, i) => {
+    const nim = str_(r[ix.NIM]);
+    if (!nim) return;
+    const progres = {};
+    stages_().forEach(s => {
+      progres[s.code] = {
+        ok: isTrue_(r[ix[s.code + '_OK']]),
+        tgl: date_(r[ix[s.code + '_Tanggal']], tz),
+        cat: str_(r[ix[s.code + '_Catatan']]),
+        x: s.extra ? str_(r[ix[extraCol_(s)]]) : ''
+      };
+    });
+    const upd = r[ix.Diperbarui];
+    students.push({
+      no: i + 1,
+      nim: nim,
+      nama: str_(r[ix.Nama]),
+      angkatan: str_(r[ix.Angkatan]) || nim.slice(0, 2),
+      judul: str_(r[ix.Judul]),
+      peran: str_(r[ix.Peran]),
+      pembimbingLain: str_(r[ix.Pembimbing_Lain]),
+      konsentrasi: str_(r[ix.Konsentrasi]),
+      hp: str_(r[ix.No_HP]),
+      foto: ix.Foto != null ? str_(r[ix.Foto]) : '',
+      fotoUjian: ix.Foto_Ujian != null ? str_(r[ix.Foto_Ujian]) : '',
+      fotoUjianKet: ix.Foto_Ujian_Ket != null ? str_(r[ix.Foto_Ujian_Ket]) : '',
+      fotoUjianHide: ix.Foto_Ujian_Hide != null ? isTrue_(r[ix.Foto_Ujian_Hide]) : false,
+      diperbarui: upd instanceof Date ? upd.toISOString() : str_(upd),
+      progres: progres,
+      _hash: str_(r[ix.PIN_Hash])
+    });
+  });
+  const l = sheet_(SH.LAMP).getDataRange().getValues();
+  const lx = index_(l.shift().map(h => String(h).trim()));
+  const lampiran = l.filter(r => str_(r[lx.ID])).map(r => ({
+    id: str_(r[lx.ID]), nim: str_(r[lx.NIM]), jenis: str_(r[lx.Jenis]), nama: str_(r[lx.Nama_File]),
+    link: str_(r[lx.Link]), sumber: str_(r[lx.Sumber]), tanggal: date_(r[lx.Tanggal], tz)
+  }));
+  const cs = catSheet_().getDataRange().getValues();
+  const cx = index_(cs.shift().map(h => String(h).trim()));
+  const catatan = cs.filter(r => str_(r[cx.ID])).map(r => ({
+    id: str_(r[cx.ID]), nim: str_(r[cx.NIM]), tahap: str_(r[cx.Tahap]), teks: str_(r[cx.Catatan]),
+    tanggal: date_(r[cx.Tanggal], tz), status: str_(r[cx.Status]) || 'baru', tglSelesai: date_(r[cx.Tgl_Selesai], tz),
+    oleh: cx.Oleh != null && str_(r[cx.Oleh]) === 'mhs' ? 'mhs' : 'dosen'
+  }));
+  const is = infoSheet_().getDataRange().getValues();
+  const ixi = index_(is.shift().map(h => String(h).trim()));
+  const info = is.filter(r => str_(r[ixi.ID])).map(r => ({
+    id: str_(r[ixi.ID]), jenis: str_(r[ixi.Jenis]), judul: str_(r[ixi.Judul]), ket: str_(r[ixi.Keterangan]),
+    link: str_(r[ixi.Link]), fid: str_(r[ixi.File_ID]), tanggal: date_(r[ixi.Tanggal], tz), pin: isTrue_(r[ixi.Sematkan])
+  })).sort((a, b) => (b.pin - a.pin) || (b.tanggal > a.tanggal ? 1 : b.tanggal < a.tanggal ? -1 : 0));
+  const data = { students: students, lampiran: lampiran, catatan: catatan, info: info, t: Date.now() };
+  putBig_(CACHE_KEY, data);
+  return data;
+}
+
+/* =================== AUTENTIKASI =================== */
+
+function secret_() {
+  const p = PropertiesService.getScriptProperties();
+  let s = p.getProperty('LB_SECRET');
+  if (!s) { s = Utilities.getUuid() + Utilities.getUuid(); p.setProperty('LB_SECRET', s); }
+  return s;
+}
+function hashPin_(nim, pin) {
+  return Utilities.base64EncodeWebSafe(Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256, secret_() + '|' + nim + '|' + pin, Utilities.Charset.UTF_8));
+}
+function sign_(body) {
+  return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(body, secret_())).replace(/=+$/, '');
+}
+function makeToken_(p) {
+  p.e = Date.now() + TOKEN_DAYS * 86400000;
+  const body = Utilities.base64EncodeWebSafe(JSON.stringify(p)).replace(/=+$/, '');
+  return body + '.' + sign_(body);
+}
+function readToken_(t, role) {
+  if (!t || String(t).indexOf('.') < 0) throw new Error('SESI: Silakan login kembali.');
+  const parts = String(t).split('.');
+  if (sign_(parts[0]) !== parts[1]) throw new Error('SESI: Sesi tidak valid, silakan login kembali.');
+  let b = parts[0]; while (b.length % 4) b += '=';
+  const p = JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(b)).getDataAsString());
+  if (!p.e || p.e < Date.now()) throw new Error('SESI: Sesi berakhir, silakan login kembali.');
+  if (role && p.r !== role) throw new Error('SESI: Akses ditolak.');
+  return p;
+}
+function studentToken_(hash, nim) { return makeToken_({ s: nim, r: 'mhs', h: hash.slice(0, 12) }); }
+function authStudent_(token) {
+  const p = readToken_(token, 'mhs');
+  const st = findStudent_(p.s);
+  // Jika PIN direset dosen, token lama otomatis tidak berlaku.
+  if (!st || !st._hash || st._hash.slice(0, 12) !== p.h) throw new Error('SESI: Sesi berakhir, silakan login kembali.');
+  return { nim: p.s, st: st };
+}
+function authDosen_(token) {
+  const p = readToken_(token, 'dosen');
+  if (hashPin_('DOSEN', settings_().PIN_DOSEN).slice(0, 12) !== p.h) throw new Error('SESI: PIN dosen telah diubah, silakan login kembali.');
+  return p;
+}
+
+// Batasi tebakan PIN: 5x salah -> kunci 15 menit.
+function guard_(key) {
+  const n = Number(CacheService.getScriptCache().get('LB_TRY_' + key) || 0);
+  if (n >= 5) throw new Error('Terlalu banyak percobaan PIN salah. Coba lagi 15 menit lagi.');
+}
+function fail_(key) {
+  const c = CacheService.getScriptCache();
+  c.put('LB_TRY_' + key, String(Number(c.get('LB_TRY_' + key) || 0) + 1), 900);
+}
+function okTry_(key) { CacheService.getScriptCache().remove('LB_TRY_' + key); }
+
+/* =================== PENGATURAN & DRIVE =================== */
+
+function settings_() {
+  const c = CacheService.getScriptCache();
+  const hit = c.get('LB_SET');
+  if (hit) return JSON.parse(hit);
+  const v = sheet_(SH.SET).getDataRange().getValues();
+  const s = {};
+  v.slice(1).forEach(r => { if (r[0]) s[String(r[0]).trim()] = String(r[1] == null ? '' : r[1]).trim(); });
+  s.KONSENTRASI_LIST = String(s.KONSENTRASI || '').split(',').map(x => x.trim()).filter(String);
+  s.BATAS_MACET_HARI = Number(s.BATAS_MACET_HARI) || 30;
+  s.TAHAPAN = readTahapan_();
+  c.put('LB_SET', JSON.stringify(s), CACHE_TTL);
+  return s;
+}
+function readTahapan_() {
+  const sh = SpreadsheetApp.getActive().getSheetByName(SH.TAHAP);
+  const def = DEFAULT_STAGES.map(x => Object.assign({ ct: '', bawaan: true }, x));
+  if (!sh || sh.getLastRow() < 2) return def;
+  const v = sh.getDataRange().getValues();
+  const ix = index_(v.shift().map(h => String(h).trim()));
+  const list = v.filter(r => str_(r[ix.Kode]) && str_(r[ix.Nama])).map(r => ({
+    code: str_(r[ix.Kode]), nama: str_(r[ix.Nama]),
+    fase: FASE_OK.indexOf(str_(r[ix.Fase])) >= 0 ? str_(r[ix.Fase]) : 'D',
+    extra: str_(r[ix.Ekstra]) || undefined, ct: str_(r[ix.Catatan_Tetap]), bawaan: isTrue_(r[ix.Bawaan])
+  }));
+  return list.length ? list : def;
+}
+
+function writeTahapan_(list) {
+  const ss = SpreadsheetApp.getActive();
+  let sh = ss.getSheetByName(SH.TAHAP);
+  if (!sh) sh = ss.insertSheet(SH.TAHAP);
+  sh.clearContents();
+  const rows = [TAHAP_COLS].concat(list.map(t => [t.code, safe_(t.nama), t.fase, t.extra || '', safe_(t.ct || ''), t.bawaan ? 'TRUE' : 'FALSE']));
+  sh.getRange(1, 1, rows.length, TAHAP_COLS.length).setValues(rows);
+  sh.getRange(1, 1, 1, TAHAP_COLS.length).setFontWeight('bold');
+  sh.setFrozenRows(1);
+}
+
+// Dosen mengatur tahapan: ubah nama, fase, urutan, catatan tetap, tambah tahapan baru (mis. Yudisium, Wisuda).
+function apiSaveTahapan_(r) {
+  authDosen_(r.token);
+  const lama = readTahapan_();
+  const byCode = {}; lama.forEach(t => { byCode[t.code] = t; });
+  const inp = Array.isArray(r.tahapan) ? r.tahapan : [];
+  if (!inp.length) throw new Error('Daftar tahapan kosong.');
+  let max = 0;
+  lama.concat(inp).forEach(t => { const n = Number(String(t.code || '').replace(/\D/g, '')); if (n > max) max = n; });
+  const seen = {};
+  const list = inp.map(t => {
+    const nama = String(t.nama || '').trim().slice(0, 120);
+    if (nama.length < 2) throw new Error('Nama tahapan tidak boleh kosong.');
+    const fase = FASE_OK.indexOf(t.fase) >= 0 ? t.fase : 'D';
+    let code = String(t.code || '');
+    if (!byCode[code]) code = 'T' + String(++max).padStart(2, '0');
+    if (seen[code]) throw new Error('Kode tahapan ganda.');
+    seen[code] = 1;
+    const old = byCode[code] || {};
+    return { code: code, nama: nama, fase: fase, extra: old.extra, ct: String(t.ct || '').trim().slice(0, 2000), bawaan: !!old.bawaan };
+  });
+  lama.filter(t => t.bawaan && !seen[t.code]).forEach(t => { throw new Error('Tahapan bawaan "' + t.nama + '" tidak dapat dihapus.'); });
+  // urutkan per fase (A→D), urutan dalam fase mengikuti susunan dosen
+  list.sort((a, b) => FASE_OK.indexOf(a.fase) - FASE_OK.indexOf(b.fase));
+  withLock_(() => { writeTahapan_(list); });
+  clearCache_(); ST_MEMO_ = null;
+  withLock_(() => { mhs_(); });   // tambahkan kolom tahapan baru di sheet Mahasiswa
+  clearCache_();
+  return { data: dashData_() };
+}
+
+function setSetting_(key, val) {
+  const sh = sheet_(SH.SET);
+  const v = sh.getDataRange().getValues();
+  for (let i = 1; i < v.length; i++) {
+    if (String(v[i][0]).trim() === key) { sh.getRange(i + 1, 2).setValue(val); clearCache_(); return; }
+  }
+  sh.appendRow([key, val, '']);
+  clearCache_();
+}
+// Foto profil: disimpan sebagai file di Google Drive, di sheet hanya File ID (bukan Base64).
+function apiSetFoto_(r) {
+  const p = readToken_(r.token);
+  let nim;
+  if (p.r === 'mhs') nim = authStudent_(r.token).nim;
+  else { authDosen_(r.token); nim = cleanNim_(r.nim); }
+  let id = '';
+  if (r.data) {
+    const bytes = Utilities.base64Decode(r.data);
+    if (bytes.length > 2 * 1024 * 1024) throw new Error('Ukuran foto terlalu besar.');
+    const file = fotoFolder_().createFile(Utilities.newBlob(bytes, 'image/jpeg', 'foto_' + nim + '_' + Date.now() + '.jpg'));
+    // Agar foto bisa tampil di aplikasi (siapa pun yang punya link dapat melihat).
+    try { file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (e) { }
+    id = file.getId();
+  }
+  let old = '';
+  withLock_(() => {
+    const M = mhs_();
+    if (M.ix.Foto == null) {   // database lama: tambah kolom Foto otomatis
+      M.sh.getRange(1, M.head.length + 1).setValue('Foto').setFontWeight('bold');
+      M.head.push('Foto'); M.ix.Foto = M.head.length - 1;
+      M.v.forEach((row, k) => { if (k > 0) row.push(''); });
+      M.v[0].push('Foto');
+    }
+    const i = findRow_(M, nim);
+    if (i < 0) throw new Error('NIM tidak ditemukan.');
+    old = str_(M.v[i][M.ix.Foto]);
+    M.v[i][M.ix.Foto] = id;
+    writeRow_(M, i);
+  });
+  if (old && !/^https?:/i.test(old)) { try { DriveApp.getFileById(old).setTrashed(true); } catch (e) { } }
+  clearCache_();
+  return { foto: id };
+}
+
+// Foto kegiatan/bukti ujian skripsi (tampil di galeri Sebaran untuk memotivasi teman-teman)
+function apiSetFotoUjian_(r) {
+  const p = readToken_(r.token);
+  let nim, dosen = false;
+  if (p.r === 'mhs') {
+    const a = authStudent_(r.token); nim = a.nim;
+    if (!(a.st.progres.T17 && a.st.progres.T17.ok)) throw new Error('Foto ujian dapat diunggah setelah tahap Ujian Skripsi selesai.');
+  } else { authDosen_(r.token); nim = cleanNim_(r.nim); dosen = true; }
+  if (dosen && r.data) throw new Error('Dosen hanya dapat menghapus foto ujian.');
+  let id = '';
+  if (r.data) {
+    const bytes = Utilities.base64Decode(r.data);
+    if (bytes.length > 3 * 1024 * 1024) throw new Error('Ukuran foto terlalu besar (maks. 3 MB).');
+    const f = ujianFolder_().createFile(Utilities.newBlob(bytes, 'image/jpeg', 'ujian_' + nim + '_' + Date.now() + '.jpg'));
+    try { f.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (e) { }
+    id = f.getId();
+  }
+  const ket = r.data ? String(r.ket || '').trim().slice(0, 200) : '';
+  let old = '';
+  withLock_(() => {
+    const M = mhs_();
+    const i = findRow_(M, nim);
+    if (i < 0) throw new Error('NIM tidak ditemukan.');
+    old = str_(M.v[i][M.ix.Foto_Ujian]);
+    M.v[i][M.ix.Foto_Ujian] = id;
+    M.v[i][M.ix.Foto_Ujian_Ket] = safe_(ket);
+    if (M.ix.Foto_Ujian_Hide != null) M.v[i][M.ix.Foto_Ujian_Hide] = '';
+    writeRow_(M, i);
+  });
+  if (old && !/^https?:/i.test(old)) { try { DriveApp.getFileById(old).setTrashed(true); } catch (e) { } }
+  clearCache_();
+  return { fotoUjian: id, fotoUjianKet: ket };
+}
+// Dosen: sembunyikan / tampilkan kembali foto ujian tanpa menghapus filenya.
+function apiHideFotoUjian_(r) {
+  authDosen_(r.token);
+  const nim = cleanNim_(r.nim), hide = r.hide === true || r.hide === 'true';
+  withLock_(() => {
+    const M = mhs_();
+    const i = findRow_(M, nim);
+    if (i < 0) throw new Error('NIM tidak ditemukan.');
+    M.v[i][M.ix.Foto_Ujian_Hide] = hide ? 'TRUE' : '';
+    writeRow_(M, i);
+  });
+  clearCache_();
+  return { nim: nim, hide: hide };
+}
+function ujianFolder_() {
+  const id = settings_().UJIAN_FOLDER_ID;
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) { } }
+  const f = folder_().createFolder('Foto Ujian Skripsi');
+  setSetting_('UJIAN_FOLDER_ID', f.getId());
+  return f;
+}
+
+// Foto dosen pemilik aplikasi (tampil kecil di samping nama dosen)
+function apiSetFotoDosen_(r) {
+  authDosen_(r.token);
+  const old = settings_().FOTO_DOSEN;
+  let id = '';
+  if (r.data) {
+    const bytes = Utilities.base64Decode(r.data);
+    if (bytes.length > 2 * 1024 * 1024) throw new Error('Ukuran foto terlalu besar.');
+    const f = fotoFolder_().createFile(Utilities.newBlob(bytes, 'image/jpeg', 'foto_dosen_' + Date.now() + '.jpg'));
+    try { f.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (e) { }
+    id = f.getId();
+  }
+  setSetting_('FOTO_DOSEN', id);
+  if (old && !/^https?:/i.test(old)) { try { DriveApp.getFileById(old).setTrashed(true); } catch (e) { } }
+  clearCache_();
+  return { meta: meta_() };
+}
+
+// Pengumuman & unduhan (buku panduan, pengumuman, surat edaran) untuk semua mahasiswa
+function infoSheet_() {
+  const ss = SpreadsheetApp.getActive();
+  let sh = ss.getSheetByName(SH.INFO);
+  if (!sh) { ensureSheet_(ss, SH.INFO, INFO_COLS); sh = ss.getSheetByName(SH.INFO); }
+  return sh;
+}
+function apiAddInfo_(r) {
+  authDosen_(r.token);
+  const jenis = JENIS_INFO.indexOf(r.jenis) >= 0 ? r.jenis : 'Lainnya';
+  const judul = String(r.judul || '').trim().slice(0, 200);
+  if (judul.length < 3) throw new Error('Judul wajib diisi.');
+  const ket = String(r.ket || '').trim().slice(0, 2000);
+  let link = String(r.link || '').trim(), fid = '';
+  if (r.data) {
+    const bytes = Utilities.base64Decode(r.data);
+    if (bytes.length > MAX_UPLOAD) throw new Error('Ukuran file melebihi 10 MB. Gunakan link Google Drive.');
+    const nama = (jenis + '_' + String(r.fileName || 'file')).replace(/[\\/:*?"<>|]/g, '_').slice(0, 180);
+    const f = infoFolder_().createFile(Utilities.newBlob(bytes, r.mime || 'application/octet-stream', nama));
+    try { f.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (e) { }
+    fid = f.getId(); link = f.getUrl();
+  } else if (link && !/^https?:\/\/\S+$/i.test(link)) throw new Error('Link harus diawali https://');
+  if (!link && !ket) throw new Error('Isi link/file atau keterangan pengumuman.');
+  const id = 'I' + Date.now().toString(36) + Math.floor(Math.random() * 1e4);
+  const now = new Date();
+  withLock_(() => {
+    const sh = infoSheet_();
+    const head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(h => String(h).trim());
+    const ix = index_(head), row = head.map(() => '');
+    row[ix.ID] = id; row[ix.Jenis] = jenis; row[ix.Judul] = safe_(judul); row[ix.Keterangan] = safe_(ket);
+    row[ix.Link] = safe_(link); row[ix.File_ID] = fid; row[ix.Tanggal] = now; row[ix.Sematkan] = !!r.pin;
+    sh.appendRow(row);
+  });
+  clearCache_();
+  return { data: dashData_() };
+}
+function apiDelInfo_(r) {
+  authDosen_(r.token);
+  withLock_(() => {
+    const sh = infoSheet_(), v = sh.getDataRange().getValues(), ix = index_(v[0].map(h => String(h).trim()));
+    for (let i = v.length - 1; i >= 1; i--) if (str_(v[i][ix.ID]) === r.id) {
+      const fid = str_(v[i][ix.File_ID]);
+      if (fid) { try { DriveApp.getFileById(fid).setTrashed(true); } catch (e) { } }
+      sh.deleteRow(i + 1); break;
+    }
+  });
+  clearCache_();
+  return { data: dashData_() };
+}
+function apiPinInfo_(r) {
+  authDosen_(r.token);
+  withLock_(() => {
+    const sh = infoSheet_(), v = sh.getDataRange().getValues(), ix = index_(v[0].map(h => String(h).trim()));
+    for (let i = 1; i < v.length; i++) if (str_(v[i][ix.ID]) === r.id) { sh.getRange(i + 1, ix.Sematkan + 1).setValue(!!r.pin); break; }
+  });
+  clearCache_();
+  return { data: dashData_() };
+}
+function infoFolder_() {
+  const id = settings_().INFO_FOLDER_ID;
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) { } }
+  const f = folder_().createFolder('Pengumuman & Unduhan');
+  setSetting_('INFO_FOLDER_ID', f.getId());
+  return f;
+}
+
+function fotoFolder_() {
+  const id = settings_().FOTO_FOLDER_ID;
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) { } }
+  const f = folder_().createFolder('Foto Profil Mahasiswa');
+  setSetting_('FOTO_FOLDER_ID', f.getId());
+  return f;
+}
+
+function folder_() {
+  const id = settings_().FOLDER_ID;
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) { } }
+  const f = DriveApp.createFolder('Lampiran Logbook Bimbingan - Safwan Kasma');
+  setSetting_('FOLDER_ID', f.getId());
+  return f;
+}
+
+/* =================== UTIL =================== */
+
+function sheet_(name) {
+  const sh = SpreadsheetApp.getActive().getSheetByName(name);
+  if (!sh) throw new Error('Sheet "' + name + '" tidak ditemukan. Jalankan fungsi setup.');
+  return sh;
+}
+function mhs_() {
+  const sh = sheet_(SH.MHS);
+  const v = sh.getDataRange().getValues();
+  const head = v[0].map(h => String(h).trim());
+  // Tahapan baru (dari Pengaturan) -> kolomnya ditambahkan otomatis.
+  const miss = mhsHeaders_().filter(h => head.indexOf(h) < 0);
+  if (miss.length) {
+    sh.getRange(1, head.length + 1, 1, miss.length).setValues([miss]).setFontWeight('bold');
+    miss.forEach(h => head.push(h));
+    v[0] = head.slice();
+    for (let i = 1; i < v.length; i++) miss.forEach(h => v[i].push(/_OK$/.test(h) ? false : ''));
+  }
+  return { sh: sh, v: v, head: head, ix: index_(head) };
+}
+function findRow_(M, nim) {
+  for (let i = 1; i < M.v.length; i++) if (str_(M.v[i][M.ix.NIM]) === nim) return i;
+  return -1;
+}
+function sanitizeRow_(r) {
+  return r.map(v => (typeof v === 'string' && v.charAt(0) !== "'" &&
+    (/^[=+\-@]/.test(v) || /^0\d+$/.test(v))) ? "'" + v : v);
+}
+function writeRow_(M, i) {
+  // Satu panggilan setValues untuk satu baris (cepat).
+  const row = sanitizeRow_(M.v[i]);
+  M.sh.getRange(i + 1, 1, 1, row.length).setValues([row]);
+}
+function index_(head) { const o = {}; head.forEach((h, i) => { if (h) o[h] = i; }); return o; }
+function str_(v) { return v == null ? '' : String(v).trim(); }
+function isTrue_(v) { return v === true || v === 1 || /^(true|1|ya)$/i.test(String(v)); }
+function tz_() { return SpreadsheetApp.getActive().getSpreadsheetTimeZone() || 'Asia/Makassar'; }
+function date_(v, tz) {
+  if (v instanceof Date) return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+  return str_(v).slice(0, 10);
+}
+// Cegah teks diubah jadi rumus / angka (mis. "=..." atau "0812...").
+function safe_(v) {
+  v = String(v == null ? '' : v);
+  return (/^[=+\-@]/.test(v) || /^0\d+$/.test(v)) ? "'" + v : v;
+}
+function cleanNim_(nim) {
+  nim = String(nim || '').replace(/\D/g, '');
+  if (nim.length < 8 || nim.length > 15) throw new Error('NIM tidak valid.');
+  return nim;
+}
+function cleanPin_(pin) {
+  pin = String(pin || '').trim();
+  if (!/^\d{4,6}$/.test(pin)) throw new Error('PIN harus 4–6 digit angka.');
+  return pin;
+}
+function cleanHp_(hp) { return String(hp || '').replace(/[^\d+]/g, '').slice(0, 16); }
+function checkKons_(k) {
+  k = String(k || '').trim();
+  if (settings_().KONSENTRASI_LIST.indexOf(k) < 0) throw new Error('Pilih konsentrasi yang tersedia.');
+  return k;
+}
+function withLock_(fn) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try { return fn(); } finally { lock.releaseLock(); }
+}
+
+// CacheService maks. 100 KB per kunci -> data dipecah per potongan.
+function putBig_(key, obj) {
+  try {
+    const s = JSON.stringify(obj), size = 30000, n = Math.ceil(s.length / size), map = {};
+    for (let i = 0; i < n; i++) map[key + '_' + i] = s.substr(i * size, size);
+    map[key + '_n'] = String(n);
+    CacheService.getScriptCache().putAll(map, CACHE_TTL);
+  } catch (e) { }
+}
+function getBig_(key) {
+  try {
+    const c = CacheService.getScriptCache();
+    const n = Number(c.get(key + '_n') || 0);
+    if (!n) return null;
+    const keys = [];
+    for (let i = 0; i < n; i++) keys.push(key + '_' + i);
+    const got = c.getAll(keys);
+    let s = '';
+    for (let k = 0; k < keys.length; k++) { if (got[keys[k]] == null) return null; s += got[keys[k]]; }
+    return JSON.parse(s);
+  } catch (e) { return null; }
+}
+function clearCache_() {
+  ST_MEMO_ = null;
+  const c = CacheService.getScriptCache();
+  c.removeAll([CACHE_KEY + '_n', 'LB_SET']);
+}
+
+/* =================== MENU & SETUP =================== */
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('📘 Logbook')
+    .addItem('Setup / perbaiki struktur sheet', 'setup')
+    .addItem('Arsipkan mahasiswa yang sudah ujian', 'arsipkanLulus')
+    .addItem('Bersihkan cache data', 'bersihkanCache')
+    .addToUi();
+}
+
+// Edit manual di sheet -> cache langsung dihapus agar aplikasi menampilkan data terbaru.
+function onEdit() { try { clearCache_(); } catch (e) { } }
+
+function bersihkanCache() { clearCache_(); notify_('Cache dibersihkan.'); }
+
+function setup() {
+  const ss = SpreadsheetApp.getActive();
+  ensureSheet_(ss, SH.MHS, mhsHeaders_());
+  ensureSheet_(ss, SH.LAMP, LAMP_COLS);
+  ensureSheet_(ss, SH.ARSIP, mhsHeaders_());
+  ensureSheet_(ss, SH.CAT, CAT_COLS);
+  ensureSheet_(ss, SH.INFO, INFO_COLS);
+  if (!ss.getSheetByName(SH.TAHAP)) writeTahapan_(readTahapan_());
+  let set = ss.getSheetByName(SH.SET);
+  if (!set) set = ss.insertSheet(SH.SET);
+  if (set.getLastRow() === 0) set.appendRow(['Kunci', 'Nilai', 'Keterangan']);
+  set.getRange('B:B').setNumberFormat('@');
+  const defaults = [
+    ['NAMA_DOSEN', 'Safwan Kasma, S.Kom., M.Pd.', 'Nama lengkap + gelar dosen pengguna aplikasi'],
+    ['NAMA_SINGKAT', 'Safwan Kasma', 'Nama singkat (tampil di label peran)'],
+    ['INSTANSI', 'Universitas Cokroaminoto Palopo', 'Tampil di halaman login'],
+    ['NAMA_APLIKASI', 'SKRIPSIKU', 'Judul aplikasi'],
+    ['PIN_DOSEN', '123456', 'GANTI segera! PIN login dasbor dosen (angka)'],
+    ['KONSENTRASI', 'DESAIN WEBSITE, JARINGAN KOMPUTER, MULTIMEDIA, REKAYASA PERANGKAT LUNAK, SISTEM INFORMASI GEOGRAFIS', 'Pisahkan dengan koma'],
+    ['BATAS_MACET_HARI', '30', 'Tidak update lebih dari X hari = macet'],
+    ['FOLDER_ID', '', 'Folder Google Drive lampiran (otomatis dibuat)'],
+    ['LINK_DAFTAR_SEMPRO', '', 'Link formulir pendaftaran Seminar Proposal (diatur dari dasbor dosen)'],
+    ['LINK_DAFTAR_UJIAN', '', 'Link formulir pendaftaran Ujian Skripsi (diatur dari dasbor dosen)']
+  ];
+  const have = set.getDataRange().getValues().map(r => String(r[0]).trim());
+  defaults.forEach(d => { if (have.indexOf(d[0]) < 0) set.appendRow(d); });
+  secret_();
+  clearCache_();
+  folder_();
+  notify_('Setup selesai. Lanjutkan: Deploy > New deployment > Web app.');
+}
+
+function ensureSheet_(ss, name, headers) {
+  let sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  if (sh.getLastRow() === 0) {
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    return;
+  }
+  const cur = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(h => String(h).trim());
+  const miss = headers.filter(h => cur.indexOf(h) < 0);
+  if (miss.length) sh.getRange(1, cur.length + 1, 1, miss.length).setValues([miss]).setFontWeight('bold');
+}
+
+// Pindahkan mahasiswa yang sudah "Ujian Skripsi" (T17) ke sheet Arsip agar sheet utama tetap ringan.
+function arsipkanLulus() {
+  let moved = 0;
+  withLock_(() => {
+    const M = mhs_();
+    const A = sheet_(SH.ARSIP);
+    const ah = A.getRange(1, 1, 1, A.getLastColumn()).getValues()[0].map(h => String(h).trim());
+    const rows = [], del = [];
+    for (let i = 1; i < M.v.length; i++) {
+      const akhir = stages_()[stages_().length - 1];
+      if (isTrue_(M.v[i][M.ix[akhir.code + '_OK']])) {
+        rows.push(ah.map(h => M.ix[h] != null ? M.v[i][M.ix[h]] : ''));
+        del.push(i + 1);
+      }
+    }
+    if (rows.length) A.getRange(A.getLastRow() + 1, 1, rows.length, ah.length).setValues(rows);
+    del.reverse().forEach(r => M.sh.deleteRow(r));
+    moved = rows.length;
+  });
+  clearCache_();
+  notify_(moved + ' mahasiswa dipindahkan ke sheet Arsip.');
+}
+
+function notify_(msg) {
+  try { SpreadsheetApp.getActive().toast(msg, 'Logbook', 6); } catch (e) { }
+  Logger.log(msg);
+}
